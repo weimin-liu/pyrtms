@@ -11,8 +11,10 @@ dependencies = [
     "pandas",
     "matplotlib",
     "tqdm",
-    "h5py"
     ]
+
+[project.optional-dependencies]
+hdf5 = ["h5py"]
 
 [project.scripts]
 rtms = "pyrtms.__main__:main"

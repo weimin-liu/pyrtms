@@ -27,7 +27,6 @@ from tqdm import tqdm
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="pyopenms")
 import matplotlib.pyplot as plt
-import h5py
 
 
 CalibCoefficients: type = tuple[float, float, float, float]
@@ -71,16 +70,28 @@ class _MMapCursor:
         return self.pos
 
 
+def _require_h5py():
+    try:
+        import h5py
+    except (ImportError, OSError) as exc:
+        raise ImportError(
+            "HDF5 export requires a working h5py installation. "
+            "Install the HDF5 extra with: python -m pip install '.[hdf5]'"
+        ) from exc
+    return h5py
+
+
 def write_intensities_to_hdf5(data:List[Tuple[np.array, np.array]], path, **kwargs):
     if os.path.exists(path):
         raise FileExistsError(path)
+    h5py = _require_h5py()
     with h5py.File(path, "w") as f:
         dset = f.create_dataset(
             'intensities',
             shape=(len(data), len(data[0][0])),
             dtype='float64',
             chunks=(1, len(data[0][0])),
-            kwargs=kwargs,
+            **kwargs,
         )
         for i, spectrum in enumerate(data):
             dset[i, :] = spectrum[1]

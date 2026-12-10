@@ -1,5 +1,11 @@
 # pyrtms
 
+## Installation
+
+Run `python -m pip install .` from the checkout for the reader, peak
+processing, and Shiny app. HDF5 export is optional. To enable it,
+run `python -m pip install '.[hdf5]'` in the same environment.
+
 ## Read saved DataAnalysis lock-mass calibration
 
 ```python
