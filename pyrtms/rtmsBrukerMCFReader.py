@@ -11,6 +11,8 @@ from typing import List, Optional, Dict, Tuple, Callable, Any
 import struct
 import threading
 from collections import OrderedDict
+from pathlib import Path
+from xml.etree import ElementTree
 import zlib
 import multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +27,6 @@ from tqdm import tqdm
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="pyopenms")
 import matplotlib.pyplot as plt
-import h5py
 
 
 CalibCoefficients: type = tuple[float, float, float, float]
@@ -69,16 +70,28 @@ class _MMapCursor:
         return self.pos
 
 
+def _require_h5py():
+    try:
+        import h5py
+    except (ImportError, OSError) as exc:
+        raise ImportError(
+            "HDF5 export requires a working h5py installation. "
+            "Install the HDF5 extra with: python -m pip install '.[hdf5]'"
+        ) from exc
+    return h5py
+
+
 def write_intensities_to_hdf5(data:List[Tuple[np.array, np.array]], path, **kwargs):
     if os.path.exists(path):
         raise FileExistsError(path)
+    h5py = _require_h5py()
     with h5py.File(path, "w") as f:
         dset = f.create_dataset(
             'intensities',
             shape=(len(data), len(data[0][0])),
             dtype='float64',
             chunks=(1, len(data[0][0])),
-            kwargs=kwargs,
+            **kwargs,
         )
         for i, spectrum in enumerate(data):
             dset[i, :] = spectrum[1]
@@ -291,8 +304,11 @@ class RtmsBrukerMCFReader:
         return self.spots
 
     @classmethod
-    def from_dir(cls, mcfdir: str):
-        """Initialize from .d directory by parsing files"""
+    def from_dir(cls, mcfdir: str | os.PathLike, *, calibration: str = "acquisition"):
+        """Read a .d directory, optionally using saved DataAnalysis lock-mass calibration."""
+        if calibration not in ("acquisition", "dataanalysis"):
+            raise ValueError("calibration must be 'acquisition' or 'dataanalysis'")
+        mcfdir = os.fspath(mcfdir)
         files = os.listdir(mcfdir)
         mainFile = [f for f in files if f.endswith('_1.mcf')]
         if len(mainFile) == 0:
@@ -324,13 +340,20 @@ class RtmsBrukerMCFReader:
             paramBlobOffset = offsetTable["Offset"].iloc[2]
 
             metadata = retrieveMCFMetadata(mcfcon, paramBlobOffset, 0)
-            return cls(
+            reader = cls(
                 mcfdir=mcfdir,
                 files=files,
                 spotTable=spotTable,
                 offsetTable=offsetTable,
                 metadata=metadata,
             )
+            if calibration == "dataanalysis":
+                spots, corrections = _read_dataanalysis_calibration(
+                    Path(mcfdir), reader.spotTable, reader.get_spots()
+                )
+                reader.spotTable[["alpha", "beta"]] = corrections
+                reader.spots = spots
+            return reader
 
     def pick_spectrum(self, index=None, line_spec=None, **kwargs):
         """Pick peaks from spectrum"""
@@ -847,8 +870,84 @@ def readBrukerMCFIndexFile(path, calibration=False):
         return containerdf
 
 
-def newBrukerMCFReader(mcfdir):
-    return RtmsBrukerMCFReader.from_dir(mcfdir)
+def newBrukerMCFReader(mcfdir, *, calibration="acquisition"):
+    return RtmsBrukerMCFReader.from_dir(mcfdir, calibration=calibration)
+
+
+# DataAnalysis 5.0 FTMS lock-mass transformator records (Calibrator.ami v2).
+_AMI_FTMS_HEADER_PREFIX = bytes.fromhex(
+    "49 1c a4 bf 01 00 03 00 01 00 00 00 01 00 a0 bf 54 00 00 00 01 01 00 00"
+)
+_AMI_FTMS_PARAMETERS = struct.Struct("<dddIIIdd")
+
+
+def _read_dataanalysis_calibration(
+    directory: Path, acquisition: pd.DataFrame, spots: pd.DataFrame
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Return spot metadata and AMI coefficients in acquisition table order."""
+    data = (directory / "Calibrator.ami").read_bytes()
+    if len(data) < 12 or struct.unpack_from("<III", data) != (2, 0, len(data) - 12):
+        raise ValueError("Unsupported or incomplete DataAnalysis Calibrator.ami header")
+
+    scan_list = ElementTree.parse(directory / "ImagingInfo.xml").getroot()
+    scans = [
+        (int(scan.findtext("count", "0")), scan.findtext("spotName"))
+        for scan in scan_list.findall("scan")
+    ]
+    scans.sort(key=lambda scan: scan[0])
+    count = len(acquisition)
+    if not count or [number for number, _ in scans] != list(range(1, count + 1)):
+        raise ValueError("DataAnalysis calibration requires sequential scan numbers in ImagingInfo.xml")
+    scan_names = pd.Index([name for _, name in scans])
+    if not scan_names.is_unique or scan_names.hasnans:
+        raise ValueError("DataAnalysis calibration requires unique imaging spot names")
+
+    # AMI stores the transformator table in scan-number order, without GUIDs.
+    # Match ImagingInfo.xml spot names to MCF spectrum GUIDs before applying it.
+    spot_ids = spots["GuidA"].astype(str) + spots["GuidB"].astype(str)
+    if not spot_ids.is_unique or not acquisition["id"].is_unique:
+        raise ValueError("DataAnalysis calibration requires unique MCF spectrum identifiers")
+    aligned_spots = spots.set_index(spot_ids).reindex(acquisition["id"]).reset_index(drop=True)
+    scan_rows = scan_names.get_indexer(aligned_spots["SpotNumber"])
+    if len(spots) != count or np.any(scan_rows < 0) or len(np.unique(scan_rows)) != count:
+        raise ValueError("DataAnalysis calibration could not match imaging scans to MCF spectra")
+
+    modes = acquisition["calibMode"].unique()
+    if len(modes) != 1 or modes[0] not in (4, 5):
+        raise ValueError("Saved DataAnalysis calibration requires acquisition FTMS mode 4 or 5")
+    mode = int(modes[0])
+    record_header = _AMI_FTMS_HEADER_PREFIX + struct.pack("<I", mode)
+    record_footer = struct.pack("<HHI16x", 0xBFAC, 0, mode)
+    record_size = len(record_header) + _AMI_FTMS_PARAMETERS.size + len(record_footer)
+    table_header = struct.pack("<II", 0xBFA00001, count) + record_header
+    table_position = data.find(table_header, 12)
+    if table_position < 0 or data.find(table_header, table_position + 1) >= 0:
+        raise ValueError("No unique supported FTMS lock-mass table found in Calibrator.ami")
+    start = table_position + 8
+    stop = start + count * record_size
+    if stop > len(data):
+        raise ValueError("Incomplete FTMS lock-mass table in Calibrator.ami")
+
+    records = []
+    for offset in range(start, stop, record_size):
+        record = data[offset:offset + record_size]
+        if not record.startswith(record_header) or not record.endswith(record_footer):
+            raise ValueError("Unsupported FTMS lock-mass record in Calibrator.ami")
+        records.append(_AMI_FTMS_PARAMETERS.unpack_from(record, len(record_header)))
+    parameters = np.asarray(records)[scan_rows]
+    correction = parameters[:, :2]
+    geometry = ["frequencyHigh", "size", "ftmsRawMode", "frequencyLow", "frequencyWidth"]
+    if (
+        not np.isfinite(parameters).all()
+        or np.any(parameters[:, 3] != 0)
+        or (mode == 4 and np.any(correction[:, 0] != 0))
+        or not np.array_equal(parameters[:, [2, 4, 5, 6, 7]], acquisition[geometry].to_numpy(dtype=float))
+    ):
+        raise ValueError("Calibrator.ami FTMS calibration is incompatible with the acquisition")
+    if mode == 4:
+        # Match the beta sign convention used by readMCFCalibration for mode 4.
+        correction[:, 1] *= -1
+    return aligned_spots, correction
 
 
 def mcf_blobSeek(fcon, offset, page):

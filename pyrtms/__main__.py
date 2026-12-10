@@ -4,12 +4,15 @@ import os
 import shiny
 import matplotlib.pyplot as plt
 import multiprocessing as mp
-import h5py
 
 try:
-    from pyrtms.rtmsBrukerMCFReader import RtmsBrukerMCFReader, Pipeline, BatchProcessor, write_intensities_to_hdf5
+    from pyrtms.rtmsBrukerMCFReader import (
+        RtmsBrukerMCFReader, Pipeline, BatchProcessor, _require_h5py, write_intensities_to_hdf5,
+    )
 except ImportError:
-    from rtmsBrukerMCFReader import RtmsBrukerMCFReader, Pipeline, BatchProcessor, write_intensities_to_hdf5
+    from rtmsBrukerMCFReader import (
+        RtmsBrukerMCFReader, Pipeline, BatchProcessor, _require_h5py, write_intensities_to_hdf5,
+    )
 import threading
 import time
 import webbrowser
@@ -100,6 +103,7 @@ def server(input, output, session):
             return
 
         try:
+            h5py = _require_h5py()
             reader = RtmsBrukerMCFReader.from_dir(str(input.data_path()))
 
             dfilename = os.path.basename(input.data_path())
