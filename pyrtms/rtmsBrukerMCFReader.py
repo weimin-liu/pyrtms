@@ -875,12 +875,10 @@ def newBrukerMCFReader(mcfdir, *, calibration="acquisition"):
 
 
 # DataAnalysis 5.0 FTMS lock-mass transformator records (Calibrator.ami v2).
-_AMI_FTMS_HEADER = bytes.fromhex(
-    "49 1c a4 bf 01 00 03 00 01 00 00 00 01 00 a0 bf 54 00 00 00 01 01 00 00 05 00 00 00"
+_AMI_FTMS_HEADER_PREFIX = bytes.fromhex(
+    "49 1c a4 bf 01 00 03 00 01 00 00 00 01 00 a0 bf 54 00 00 00 01 01 00 00"
 )
-_AMI_FTMS_FOOTER = struct.pack("<HHI16x", 0xBFAC, 0, 5)
 _AMI_FTMS_PARAMETERS = struct.Struct("<dddIIIdd")
-_AMI_FTMS_RECORD_SIZE = len(_AMI_FTMS_HEADER) + _AMI_FTMS_PARAMETERS.size + len(_AMI_FTMS_FOOTER)
 
 
 def _read_dataanalysis_calibration(
@@ -914,31 +912,41 @@ def _read_dataanalysis_calibration(
     if len(spots) != count or np.any(scan_rows < 0) or len(np.unique(scan_rows)) != count:
         raise ValueError("DataAnalysis calibration could not match imaging scans to MCF spectra")
 
-    table_header = struct.pack("<II", 0xBFA00001, count) + _AMI_FTMS_HEADER
+    modes = acquisition["calibMode"].unique()
+    if len(modes) != 1 or modes[0] not in (4, 5):
+        raise ValueError("Saved DataAnalysis calibration requires acquisition FTMS mode 4 or 5")
+    mode = int(modes[0])
+    record_header = _AMI_FTMS_HEADER_PREFIX + struct.pack("<I", mode)
+    record_footer = struct.pack("<HHI16x", 0xBFAC, 0, mode)
+    record_size = len(record_header) + _AMI_FTMS_PARAMETERS.size + len(record_footer)
+    table_header = struct.pack("<II", 0xBFA00001, count) + record_header
     table_position = data.find(table_header, 12)
     if table_position < 0 or data.find(table_header, table_position + 1) >= 0:
         raise ValueError("No unique supported FTMS lock-mass table found in Calibrator.ami")
     start = table_position + 8
-    stop = start + count * _AMI_FTMS_RECORD_SIZE
+    stop = start + count * record_size
     if stop > len(data):
         raise ValueError("Incomplete FTMS lock-mass table in Calibrator.ami")
 
     records = []
-    for offset in range(start, stop, _AMI_FTMS_RECORD_SIZE):
-        record = data[offset:offset + _AMI_FTMS_RECORD_SIZE]
-        if not record.startswith(_AMI_FTMS_HEADER) or not record.endswith(_AMI_FTMS_FOOTER):
+    for offset in range(start, stop, record_size):
+        record = data[offset:offset + record_size]
+        if not record.startswith(record_header) or not record.endswith(record_footer):
             raise ValueError("Unsupported FTMS lock-mass record in Calibrator.ami")
-        records.append(_AMI_FTMS_PARAMETERS.unpack_from(record, len(_AMI_FTMS_HEADER)))
+        records.append(_AMI_FTMS_PARAMETERS.unpack_from(record, len(record_header)))
     parameters = np.asarray(records)[scan_rows]
     correction = parameters[:, :2]
     geometry = ["frequencyHigh", "size", "ftmsRawMode", "frequencyLow", "frequencyWidth"]
     if (
         not np.isfinite(parameters).all()
         or np.any(parameters[:, 3] != 0)
-        or not acquisition["calibMode"].eq(5).all()
+        or (mode == 4 and np.any(correction[:, 0] != 0))
         or not np.array_equal(parameters[:, [2, 4, 5, 6, 7]], acquisition[geometry].to_numpy(dtype=float))
     ):
         raise ValueError("Calibrator.ami FTMS calibration is incompatible with the acquisition")
+    if mode == 4:
+        # Match the beta sign convention used by readMCFCalibration for mode 4.
+        correction[:, 1] *= -1
     return aligned_spots, correction
 
 
