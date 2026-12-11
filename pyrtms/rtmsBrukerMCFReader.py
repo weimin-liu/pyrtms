@@ -11,6 +11,7 @@ from typing import List, Optional, Dict, Tuple, Callable, Any
 import struct
 import threading
 from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
 from xml.etree import ElementTree
 import zlib
@@ -198,6 +199,7 @@ class RtmsBrukerMCFReader:
         self.offsetTable: pd.DataFrame = offsetTable
         self.metadata: dict = metadata
         self.spots = None
+        self._acquisition_coefficients: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.get_spots()['SpotNumber'].values)
@@ -351,9 +353,85 @@ class RtmsBrukerMCFReader:
                 spots, corrections = _read_dataanalysis_calibration(
                     Path(mcfdir), reader.spotTable, reader.get_spots()
                 )
+                reader._acquisition_coefficients = reader.spotTable[["alpha", "beta"]].to_numpy(copy=True)
                 reader.spotTable[["alpha", "beta"]] = corrections
                 reader.spots = spots
             return reader
+
+    @cached_property
+    def _centroid_ids(self) -> dict[str, int]:
+        path = Path(self.mcfdir).resolve() / "peaks.sqlite"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            properties = dict(db.execute("SELECT Key, Value FROM Properties"))
+            schema_keys = ("SchemaType", "SchemaVersionMajor", "SchemaVersionMinor")
+            if tuple(properties.get(key) for key in schema_keys) != ("Imaging", "1", "2"):
+                raise ValueError("Unsupported Bruker imaging peak database schema")
+            spots = db.execute("SELECT SpotName, Id FROM Spectra").fetchall()
+        ids = dict(spots)
+        if None in ids or len(ids) != len(spots):
+            raise ValueError("Bruker centroid spectra require unique spot names")
+        return ids
+
+    def get_centroid_spectrum(self, index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return m/z, intensity and stored Bruker SNR for acquisition centroids.
+
+        Index is the same zero-based profile index used by get_spectrum.
+        The reader's calibration applies to m/z. Intensity and SNR always
+        come from the acquisition peak list. Missing SNR is returned as NaN.
+        """
+        if not 0 <= index < len(self.spotTable):
+            raise IndexError("Index out of bounds")
+
+        spot = self._centroid_spots[index]
+        peak_id = self._centroid_ids.get(spot)
+        if peak_id is None:
+            raise ValueError(f"No Bruker centroid spectrum found for spot {spot}")
+        path = Path(self.mcfdir).resolve() / "peaks.sqlite"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute(
+                "SELECT NumPeaks, PeakMzValues, PeakIntensityValues, PeakSnrValues "
+                "FROM Spectra WHERE Id = ? AND SpotName = ?",
+                (peak_id, spot),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"No Bruker centroid spectrum found for spot {spot}")
+        count, mass_blob, intensity_blob, snr_blob = row
+        if (
+            count < 0
+            or len(mass_blob) != count * 8
+            or len(intensity_blob) != count * 4
+            or (snr_blob is not None and len(snr_blob) != count * 4)
+        ):
+            raise ValueError(f"Unexpected Bruker centroid array length for spot {spot}")
+        mz = np.frombuffer(mass_blob, dtype="<f8").copy()
+        intensity = np.frombuffer(intensity_blob, dtype="<f4").copy()
+        snr = np.full(count, np.nan, dtype=np.float32) if snr_blob is None else np.frombuffer(
+            snr_blob, dtype="<f4"
+        ).copy()
+
+        if self._acquisition_coefficients is not None:
+            alpha, beta = self._acquisition_coefficients[index]
+            params = self._calib_params
+            numerator = params["frequencyHigh"][index]
+            saved_alpha = params["alpha"][index]
+            saved_beta = params["beta"][index]
+            if alpha != saved_alpha or beta != saved_beta:
+                # Convert the acquisition m/z back to its frequency denominator
+                # before applying the saved lock-mass transformator.
+                mz = numerator / (numerator / (mz - alpha / numerator) + beta - saved_beta)
+                mz += saved_alpha / numerator
+        return mz, intensity, snr
+
+    @cached_property
+    def _centroid_spots(self) -> np.ndarray:
+        spots = self.get_spots()
+        spot_ids = spots["GuidA"].astype(str) + spots["GuidB"].astype(str)
+        if not spot_ids.is_unique or not self.spotTable["id"].is_unique:
+            raise ValueError("Bruker centroid spectra require unique MCF spectrum identifiers")
+        aligned = spots.set_index(spot_ids)["SpotNumber"].reindex(self.spotTable["id"])
+        if aligned.isna().any():
+            raise ValueError("Could not match Bruker centroid spots to MCF spectra")
+        return aligned.to_numpy()
 
     def pick_spectrum(self, index=None, line_spec=None, **kwargs):
         """Pick peaks from spectrum"""
@@ -518,6 +596,49 @@ class RtmsBrukerMCFReader:
             lambda: self._casi_mz_axis(calib_coeffs, num_values, mz_lower, mz_upper)
         )
         return (mzs if return_mzs else None), raw[selection].copy()
+
+    def get_profile_peak(
+        self,
+        index: int,
+        target_mz: float,
+        tolerance: float,
+        *,
+        noise_half_width: float = 0.1,
+    ) -> tuple[float, float, float] | None:
+        """Return the highest profile apex and its estimated SNR, or None.
+
+        Tolerance and noise_half_width are in Da on either side of target_mz.
+        The noise estimate is the median finite profile intensity in the noise
+        window, excluding the peak search window. SNR is apex intensity divided
+        by that estimate, or NaN if the estimate is missing or nonpositive.
+        """
+        if not (
+            np.isfinite([target_mz, tolerance, noise_half_width]).all()
+            and target_mz > 0
+            and 0 < tolerance < noise_half_width
+        ):
+            raise ValueError("Expected finite values with target_mz > 0 and 0 < tolerance < noise_half_width")
+
+        mz, intensity = self.get_spectrum(
+            index, limits=(target_mz - noise_half_width, target_mz + noise_half_width)
+        )
+        in_window = (mz >= target_mz - tolerance) & (mz <= target_mz + tolerance)
+        center = intensity[1:-1]
+        apexes = np.flatnonzero(
+            in_window[1:-1]
+            & np.isfinite(center)
+            & (center > 0)
+            & (center > intensity[:-2])
+            & (center >= intensity[2:])
+        ) + 1
+        if not apexes.size:
+            return None
+
+        best = apexes[np.argmax(intensity[apexes])]
+        flank = intensity[~in_window & np.isfinite(intensity)]
+        noise = float(np.median(flank)) if flank.size else np.nan
+        height = float(intensity[best])
+        return float(mz[best]), height, height / noise if noise > 0 else np.nan
 
     def _cached_mz(
             self,

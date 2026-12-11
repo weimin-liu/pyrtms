@@ -29,3 +29,31 @@ uses the acquisition calibration.
 Use the m/z array returned for each pixel. Calling the pyrtms
 `Pipeline.process()` calibration workflow afterward would apply an additional
 mass shift.
+
+## Read Bruker's stored signal-to-noise ratios
+
+```python
+mz, intensity, snr = reader.get_centroid_spectrum(0)
+```
+
+For Bruker imaging peak databases with schema 1.2, this reads the
+acquisition centroid peaks and their SNR from `peaks.sqlite`. It applies
+the selected reader calibration to the centroid m/z values. The intensity
+and SNR remain the stored acquisition values. Missing SNR is represented
+by NaN. `get_spectrum()` still returns the profile m/z and intensity arrays,
+and `pick_spectrum(min_snr=...)` still uses the OpenMS threshold.
+
+## Estimate SNR for a calibrated profile peak
+
+```python
+peak = reader.get_profile_peak(0, target_mz=185.0425, tolerance=0.005)
+if peak is not None:
+    mz, intensity, snr_estimate = peak
+```
+
+This picks the highest local apex in the calibrated profile, including
+peaks absent from the acquisition centroid list. The estimated SNR is
+the apex intensity divided by the median profile intensity within
+`noise_half_width` of the target (default ±0.1 Da), excluding the peak
+search window. This uses a local median estimate, which can differ from
+the SNR reported by Bruker's peak picking.
